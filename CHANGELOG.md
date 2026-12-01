@@ -14,6 +14,10 @@ a published entry is frozen, typo included.
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-01
+
+<!-- stamped -->
+
 ### Fixed
 
 - **Wake:** an agent woken by the plugin can be put to sleep again. With fish as the pane shell it
