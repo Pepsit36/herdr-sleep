@@ -3,6 +3,8 @@
 
 use std::io;
 use std::mem::MaybeUninit;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const STDIN: libc::c_int = 0;
@@ -35,7 +37,7 @@ pub fn catch_stop_signals() {
     }
 }
 
-fn stopped() -> bool {
+pub fn stopped() -> bool {
     STOPPED.load(Ordering::Relaxed)
 }
 
@@ -162,4 +164,69 @@ pub fn capture(is_tty: bool) -> Option<Vec<u8>> {
         }
     }
     Some(data)
+}
+
+/// Starts `cmd` as the foreground job of the terminal: it leads a process
+/// group of its own, which is handed the terminal before it runs. Everything
+/// it starts shares that group, so the pane's foreground group is the job's
+/// leader, a child of this process, as it would be for a job of a shell.
+pub fn spawn_job(cmd: &mut Command) -> io::Result<Child> {
+    // Taking the terminal from the background raises SIGTTOU; the job gets the
+    // default action back before it runs.
+    // SAFETY: `signal` is async-signal-safe, so are the calls below, which run
+    // between fork and exec.
+    unsafe {
+        libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            libc::tcsetpgrp(STDIN, libc::getpid());
+            libc::signal(libc::SIGTTOU, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let child = cmd.spawn();
+    if child.is_err() {
+        // SAFETY: restores the default action.
+        unsafe { libc::signal(libc::SIGTTOU, libc::SIG_DFL) };
+    }
+    child
+}
+
+/// Waits for the job started by [`spawn_job`] and takes the terminal back, with
+/// the default action of SIGTTOU restored. Returns its exit status as a shell
+/// reports it (128 plus the signal for a job that was killed). A stop signal
+/// sent to this process is passed to the job as a hangup.
+pub fn wait_job(child: &mut Child) -> i32 {
+    let pid = child.id() as libc::pid_t;
+    let mut forwarded = false;
+    let status = loop {
+        let mut raw: libc::c_int = 0;
+        // SAFETY: `raw` is a valid out pointer.
+        let r = unsafe { libc::waitpid(pid, &mut raw, 0) };
+        if r == pid {
+            break if libc::WIFEXITED(raw) {
+                libc::WEXITSTATUS(raw)
+            } else if libc::WIFSIGNALED(raw) {
+                128 + libc::WTERMSIG(raw)
+            } else {
+                1
+            };
+        }
+        if r < 0 {
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break 1;
+            }
+            if stopped() && !forwarded {
+                forwarded = true;
+                // SAFETY: signals the job's own group.
+                unsafe { libc::kill(-pid, libc::SIGHUP) };
+            }
+        }
+    };
+    // SAFETY: plain libc calls; SIGTTOU is still ignored while the terminal is taken back.
+    unsafe {
+        libc::tcsetpgrp(STDIN, libc::getpgrp());
+        libc::signal(libc::SIGTTOU, libc::SIG_DFL);
+    }
+    status
 }

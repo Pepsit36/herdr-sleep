@@ -262,7 +262,15 @@ pub fn shell_path_of(pid: i32) -> Option<PathBuf> {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    resolve_program(text.split_whitespace().next()?)
+    resolve_program(text.split_whitespace().next()?).filter(|path| !is_placeholder(path))
+}
+
+/// Whether `path` is the Placeholder. The pane's process is the Placeholder
+/// while an agent woken by it runs, and for an instant after it quit; neither
+/// is a shell to hand the pane back to.
+fn is_placeholder(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with("herdr-sleep-ph"))
 }
 
 /// Resolve a program word (`-fish`, `/usr/bin/fish`, `fish`) to an existing
@@ -345,6 +353,15 @@ pub fn rss_kb(pid: i32) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_placeholder_is_not_a_shell() {
+        use std::path::Path;
+        assert!(super::is_placeholder(Path::new(
+            "/home/u/.config/herdr/plugins/herdr-sleep/bin/herdr-sleep-ph"
+        )));
+        assert!(!super::is_placeholder(Path::new("/usr/bin/fish")));
+    }
+
     #[test]
     fn available_memory_is_read_from_meminfo() {
         let text = "MemTotal:       16000000 kB\nMemFree:  100 kB\nMemAvailable:    4000000 kB\n";

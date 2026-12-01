@@ -30,7 +30,7 @@ ARG HERDR_VERSION=latest
 # Changes on every build of "latest" (the Makefile sets it), so that the download is not cached.
 ARG HERDR_FETCHED_AT=
 RUN apt-get update \
- && apt-get install -y --no-install-recommends procps bash jq curl ca-certificates \
+ && apt-get install -y --no-install-recommends procps bash zsh fish jq curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 # Resolves "latest" through herdr.dev, picks the asset for the build platform and checks it runs.

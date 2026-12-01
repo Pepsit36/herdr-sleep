@@ -14,6 +14,20 @@ a published entry is frozen, typo included.
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-01
+
+<!-- stamped -->
+
+### Fixed
+
+- **Wake:** an agent woken by the plugin can be put to sleep again. With fish as the pane shell it
+  was refused with "not a job of the pane's shell", because the agent ran in the shell's own
+  process group. The Placeholder now stays as the pane's process while the agent runs and starts
+  your shell with the resume command as a foreground job of its own, so aliases and `PATH` still
+  apply, a failed resume is still explained, and quitting the agent still hands the pane to a login
+  shell. Agents already woken by an earlier version sleep again after their next wake; the refusal
+  now says so.
+
 ## [0.11.1] - 2026-12-01
 
 <!-- stamped -->

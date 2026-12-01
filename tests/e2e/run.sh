@@ -175,6 +175,8 @@ new_world() {
   ROOT="$(mktemp -d /tmp/e2e.XXXXXX)"
   export HOME="$ROOT/home"
   mkdir -p "$HOME/.config/herdr"
+  # An empty file keeps zsh from asking to set itself up in a new home.
+  : >"$HOME/.zshrc"
   SERVER_LOG="$ROOT/server.log"
   STATE_DIR="$HOME/.local/state/herdr/plugins/$PLUGIN_ID"
   CONFIG_DIR="$HOME/.config/herdr/plugins/config/$PLUGIN_ID"
@@ -285,7 +287,10 @@ s2_wake_by_enter() {
   if [ "$(agent_session "$PANE_A")" = "$SID" ]; then ok "same session id ($SID)"; else bad "session id is '$(agent_session "$PANE_A")', expected $SID"; fi
   if wait_for 20 is_named "$PANE_A" alpha; then ok "the name alpha is given back"; else bad "the name after the wake is '$(agent_name "$PANE_A")', expected alpha"; fi
   if screen_has "$PANE_A" "fake claude session $SID"; then ok "the screen shows the resumed session"; else bad "the screen does not show 'fake claude session $SID'"; fi
-  if [ -z "$(placeholder_pid "$PANE_A")" ]; then ok "the Placeholder is gone"; else bad "the Placeholder still runs"; fi
+  # The Placeholder stays as the process of the pane while the agent runs, as its parent.
+  local holder
+  holder="$(placeholder_pid "$PANE_A")"
+  if [ -n "$holder" ] && [ -n "$(pgrep -P "$holder")" ]; then ok "the Placeholder only holds the pane: the agent runs under it"; else bad "no agent under the Placeholder (pid '$holder')"; fi
 }
 
 s18_woken_pane_loses_its_marker() {
@@ -769,6 +774,23 @@ s24_an_update_replaces_the_watcher() {
   if wait_for 40 is_awake_idle "$PANE_A"; then ok "alpha wakes after the update"; else bad "no wake: kind=$(agent_kind "$PANE_A")"; fi
 }
 
+s27_a_woken_agent_can_sleep_again() {
+  local shell_name shell_path
+  for shell_name in bash zsh fish; do
+    shell_path="$(command -v "$shell_name")" || { note "$shell_name is not installed: skipped"; continue; }
+    note "pane shell: $shell_name"
+    SHELL="$shell_path" new_world "$CONFIG_MANUAL" || return
+    sleep_alpha || return
+    herdr pane send-keys "$PANE_A" enter >/dev/null 2>&1
+    if wait_for 40 is_awake_idle "$PANE_A"; then ok "$shell_name: alpha wakes"; else bad "$shell_name: no wake: kind=$(agent_kind "$PANE_A")"; return; fi
+    local out
+    wait_for 30 steady_idle "$PANE_A"
+    out="$(hs sleep "$PANE_A" --json 2>&1)"
+    if wait_for 30 is_asleep "$PANE_A"; then ok "$shell_name: the woken agent sleeps again"; else bad "$shell_name: not asleep again (kind=$(agent_kind "$PANE_A")); sleep said: $out"; ps -eo pid,ppid,pgid,tpgid,args --forest | grep -E "herdr-sleep-ph|fish|claude|zsh" | grep -v grep | while read -r line; do note "$line"; done; return; fi
+    end_world
+  done
+}
+
 SCENARIOS=(
   "s1|sleep by sweep|s1_sleep_by_sweep"
   "s2|wake by Enter|s2_wake_by_enter"
@@ -796,6 +818,7 @@ SCENARIOS=(
   "s24|an update replaces the Watcher|s24_an_update_replaces_the_watcher"
   "s25|the flags of the agent come back on wake|s25_the_flags_of_the_agent_come_back"
   "s26|doctor reports what is wrong|s26_doctor"
+  "s27|a woken agent can sleep again|s27_a_woken_agent_can_sleep_again"
 )
 
 # ---------------------------------------------------------------------------
