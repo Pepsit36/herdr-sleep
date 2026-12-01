@@ -159,7 +159,7 @@ impl fmt::Display for Refusal {
             Refusal::CwdExcluded(cwd) => write!(f, "working directory {cwd} is excluded"),
             Refusal::AgentProcessNotFound => f.write_str("agent process not found in the pane"),
             Refusal::NotShellJob => f.write_str(
-                "the agent is not a job of the pane's shell (nested shell or exec), so quitting it would not return to the shell",
+                "the agent is not a job of the pane's shell (nested shell or exec, or woken by an older version: it can sleep after its next wake), so quitting it would not return to the shell",
             ),
             Refusal::ProtectedEnv(var) => write!(f, "protected environment variable {var}"),
             Refusal::BusyChildren { count, first } => {
@@ -1624,6 +1624,19 @@ mod tests {
         let t = ProcessTable::parse("10 1 100 -bash\n50 10 100 bash\n100 50 5000 claude\n");
         let r = run(&config(), &agent(), &t, &p, SleepMode::Sweep);
         assert_eq!(r, Err(Refusal::NotShellJob));
+    }
+
+    #[test]
+    fn an_agent_woken_by_the_placeholder_can_sleep_again() {
+        let p = probe(&empty_screen());
+        // The pane process (10) is the Placeholder; the user's shell (50) runs
+        // the resume command as a job with a group of its own, and the agent
+        // (100) is in that group.
+        let mut p = p;
+        p.info.as_mut().unwrap().shell_pid = 10;
+        p.info.as_mut().unwrap().foreground_process_group_id = 50;
+        let t = ProcessTable::parse("10 1 10 herdr-sleep-ph\n50 10 50 -fish\n100 50 50 claude\n");
+        assert_eq!(run(&config(), &agent(), &t, &p, SleepMode::Sweep), Ok(()));
     }
 
     #[test]
