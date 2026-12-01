@@ -51,7 +51,10 @@ impl Harness {
             &p("zsh"),
             &format!(
                 "{{ printf 'PWD=%s\\n' \"$PWD\"; \
-                 for a in \"$@\"; do printf 'ARG=%s\\n' \"$a\"; done; }} > '{}'",
+                 for a in \"$@\"; do printf 'ARG=%s\\n' \"$a\"; done; \
+                 printf 'PID=%s\\nPPID=%s\\n' \"$$\" \"$PPID\"; \
+                 for f in pgid tpgid; do printf '%s=%s\\n' \"$f\" \"$(ps -o $f= -p $$ | tr -d ' ')\"; done; \
+                 echo END; }} >> '{}'",
                 p("shell.out").display()
             ),
         );
@@ -131,14 +134,23 @@ impl Harness {
             .collect()
     }
 
-    /// Waits for the stub shell to have been exec'd; returns what it recorded.
+    /// Waits for the stub shell to have run `count` times; what each run recorded.
+    fn shell_runs(&self, count: usize) -> Vec<Vec<String>> {
+        let read = || {
+            fs::read_to_string(self.path("shell.out"))
+                .unwrap_or_default()
+                .split("END\n")
+                .filter(|run| !run.is_empty())
+                .map(|run| run.lines().map(String::from).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        wait_for("the shell to run", || read().len() >= count);
+        read()
+    }
+
+    /// What the first run of the stub shell recorded.
     fn shell_record(&self) -> Vec<String> {
-        wait_for("the shell to run", || self.path("shell.out").exists());
-        fs::read_to_string(self.path("shell.out"))
-            .unwrap()
-            .lines()
-            .map(String::from)
-            .collect()
+        self.shell_runs(1).remove(0)
     }
 
     fn rss_kib(&self) -> u64 {
@@ -244,16 +256,7 @@ fn declares_shows_replays_and_hands_over() {
     let shell = h.shell_record();
     assert_eq!(shell[0], format!("PWD={}", h.dir.display()));
     assert_eq!(&shell[1..3], ["ARG=-i".to_string(), "ARG=-c".to_string()]);
-    assert_eq!(shell.len(), 4);
-    let script = &shell[3];
-    assert!(
-        script.starts_with("ARG=claude --resume sess-1; sh -c '"),
-        "{script}"
-    );
-    assert!(
-        script.ends_with(&format!("; exec {} -l", h.path("zsh").display())),
-        "{script}"
-    );
+    assert_eq!(shell[3], "ARG=claude --resume sess-1");
 
     let replay = h.path("state/replay-1-2.txt");
     // Enter was pressed: the file ends with a newline.
@@ -349,4 +352,44 @@ fn a_stop_signal_releases_the_agent_and_ends_the_placeholder() {
     );
     // Nobody asked for a Wake: no Replay, no shell.
     assert!(!h.path("main.out").exists() && !h.path("shell.out").exists());
+}
+
+#[test]
+fn the_agent_is_a_foreground_job_of_the_placeholder_then_the_shell_takes_over() {
+    let mut h = Harness::start("job");
+    h.expect_screen("is asleep");
+    h.type_bytes(b"\r");
+    let runs = h.shell_runs(2);
+    let field = |run: &[String], key: &str| {
+        run.iter()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("{key} in {run:?}"))
+            .to_string()
+    };
+    let (job, login) = (&runs[0], &runs[1]);
+    // The job leads its own group, which owns the terminal, and its parent is
+    // the Placeholder: a Sleep sees an agent that is a job of the pane's shell.
+    assert_eq!(field(job, "PPID"), h.child.id().to_string());
+    assert_eq!(field(job, "pgid"), field(job, "PID"));
+    assert_eq!(field(job, "tpgid"), field(job, "PID"));
+    // Once the agent has quit, the login shell replaces the Placeholder.
+    assert_eq!(login[1], "ARG=-l");
+    assert_eq!(field(login, "PID"), h.child.id().to_string());
+}
+
+#[test]
+fn a_resume_that_fails_at_once_is_explained_before_the_login_shell() {
+    let mut h = Harness::start("failing");
+    // The stub shell fails the first time only.
+    script(
+        &h.path("zsh"),
+        &format!(
+            "if [ \"$1\" = -i ]; then exit 3; fi; echo started > '{}'",
+            h.path("shell.out").display()
+        ),
+    );
+    h.expect_screen("is asleep");
+    h.type_bytes(b"\r");
+    h.expect_screen("could not be resumed (exit status 3)");
+    wait_for("the login shell", || h.path("shell.out").exists());
 }

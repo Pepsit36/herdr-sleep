@@ -3,9 +3,9 @@
 
 use crate::args::Args;
 use crate::input::captured as capture_of;
-use crate::tty::RawMode;
+use crate::tty::{self, RawMode};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -49,61 +49,35 @@ fn failure_report() -> String {
     )
 }
 
-/// How the pane's shell reads the wake script. The script is typed to that
-/// shell (it runs the resume command with the user's aliases and `PATH`), so
-/// it has to be written in its syntax.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShellFamily {
-    /// `sh`, bash, zsh, dash, ksh: the exit status of the last command is `$?`.
-    Posix,
-    /// fish rejects `$?` while parsing and would exit with status 127 before
-    /// running anything: it spells the status `$status`.
-    Fish,
-    /// A shell whose syntax is unknown: no status is read, so nothing in the
-    /// script can fail to parse. A failed resume is not reported.
-    Other,
+/// The command the user's shell is asked to run: the resume command, quoted.
+/// It stays free of any shell syntax beyond quoting, so it parses the same in
+/// every shell; the exit status is read by the Placeholder, not by the script.
+fn resume_line(resume: &[String]) -> String {
+    let words: Vec<String> = resume.iter().map(|w| shell_quote(w)).collect();
+    words.join(" ")
 }
 
-impl ShellFamily {
-    fn of(shell: &str) -> Self {
-        let name = Path::new(shell)
-            .file_name()
-            .map(|n| n.to_string_lossy().trim_start_matches('-').to_string())
-            .unwrap_or_default();
-        match name.as_str() {
-            "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "mksh" | "pdksh" | "busybox" => {
-                Self::Posix
-            }
-            "fish" => Self::Fish,
-            _ => Self::Other,
-        }
+/// What to tell the user about a resume command that ended with `status`:
+/// nothing when it succeeded or ran for [`QUICK_FAILURE_SECS`] or more (an
+/// agent the user quit).
+fn failure_message(status: i32, line: &str, woke_at: u64) -> String {
+    if status == 0 {
+        return String::new();
     }
+    Command::new("sh")
+        .args(["-c", &failure_report(), "sh"])
+        .arg(status.to_string())
+        .arg(line)
+        .arg(woke_at.to_string())
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default()
 }
 
-/// The script the shell runs: the resume command, a report when it failed at
-/// once, then a login shell. Only the exit status of the resume command is
-/// spelled in the shell's own syntax; the report itself is a POSIX `sh`
-/// script, run by `sh`.
-pub fn wake_script(resume: &[String], shell: &str, woke_at: u64) -> String {
-    script_for(resume, shell, ShellFamily::of(shell), woke_at)
-}
-
-fn script_for(resume: &[String], shell: &str, family: ShellFamily, woke_at: u64) -> String {
-    let command: Vec<String> = resume.iter().map(|w| shell_quote(w)).collect();
-    let command = command.join(" ");
-    let status = match family {
-        ShellFamily::Posix => "$?",
-        ShellFamily::Fish => "$status",
-        ShellFamily::Other => {
-            return format!("{command}; exec {} -l", shell_quote(shell));
-        }
-    };
-    format!(
-        "{command}; sh -c {} sh {status} {} {woke_at}; exec {} -l",
-        shell_quote(&failure_report()),
-        shell_quote(&command),
-        shell_quote(shell)
-    )
+fn report_failure(status: i32, line: &str, woke_at: u64) {
+    let message = failure_message(status, line, woke_at);
+    let _ = io::stdout().write_all(message.as_bytes());
+    let _ = io::stdout().flush();
 }
 
 /// Keeps `[A-Za-z0-9_-]`, replaces anything else with `_`.
@@ -213,19 +187,33 @@ pub fn run(args: &Args, raw: Option<RawMode>, captured: &[u8]) -> ExitCode {
         eprintln!("herdr-sleep-ph: cannot enter {}: {e}", dir.display());
     }
 
+    // The user's shell runs the resume command, so aliases and `PATH` apply,
+    // but as a job of this process: the pane's shell is the Placeholder until
+    // the agent quits. A Sleep then sees the agent as a job of the shell, and
+    // quitting it hands the terminal back to a login shell exec'd below.
+    let line = resume_line(&args.resume);
+    let woke_at = now_secs();
     let base = Path::new(&args.shell)
         .file_name()
         .map_or_else(|| "sh".into(), |n| n.to_string_lossy().into_owned());
-    let err = Command::new(&args.shell)
-        .arg0(format!("-{base}"))
-        .args([
-            "-i",
-            "-c",
-            &wake_script(&args.resume, &args.shell, now_secs()),
-        ])
-        .env("PWD", &dir)
-        .exec();
-    eprintln!("herdr-sleep-ph: cannot run {}: {err}", args.shell);
+    let mut job = Command::new(&args.shell);
+    job.arg0(format!("-{base}"))
+        .args(["-i", "-c", &line])
+        .env("PWD", &dir);
+    match tty::spawn_job(&mut job) {
+        Ok(mut child) => {
+            let status = tty::wait_job(&mut child);
+            if tty::stopped() {
+                return ExitCode::from(1);
+            }
+            report_failure(status, &line, woke_at);
+            let err = Command::new(&args.shell).arg("-l").env("PWD", &dir).exec();
+            eprintln!("herdr-sleep-ph: cannot run {}: {err}", args.shell);
+            // The agent already ran: resuming it again would be wrong.
+            return ExitCode::from(127);
+        }
+        Err(err) => eprintln!("herdr-sleep-ph: cannot run {}: {err}", args.shell),
+    }
 
     let err = Command::new(&args.resume[0])
         .args(&args.resume[1..])
@@ -252,138 +240,29 @@ mod tests {
     }
 
     #[test]
-    fn script_resumes_reports_a_failure_then_falls_back_to_a_login_shell() {
+    fn the_resume_command_is_quoted_and_nothing_else() {
         let resume = vec!["claude".to_string(), "--resume".into(), "s 1".into()];
-        let script = wake_script(&resume, "/bin/zsh", 1700000000);
-        assert!(script.starts_with("claude --resume 's 1'; sh -c '"));
-        assert!(script.ends_with("; exec /bin/zsh -l"));
+        assert_eq!(resume_line(&resume), "claude --resume 's 1'");
     }
 
     #[test]
-    fn the_status_is_spelled_in_the_syntax_of_the_shell() {
-        let resume = vec!["claude".to_string()];
-        let posix = wake_script(&resume, "/bin/zsh", 1700000000);
+    fn a_quick_failure_is_explained() {
+        let text = failure_message(3, "sh -c 'exit 3'", now_secs());
         assert!(
-            posix.contains(" sh $? ") && !posix.contains("$status"),
-            "{posix}"
+            text.contains("could not be resumed (exit status 3)"),
+            "{text}"
         );
-        let login = wake_script(&resume, "-bash", 1700000000);
-        assert!(login.contains(" sh $? "), "{login}");
-        let fish = wake_script(&resume, "/usr/bin/fish", 1700000000);
-        assert!(
-            fish.contains(" sh $status ") && !fish.contains("$?"),
-            "{fish}"
-        );
-        // An unknown shell gets a script with no status at all.
-        let other = wake_script(&resume, "/usr/bin/nu", 1700000000);
-        assert_eq!(other, "claude; exec /usr/bin/nu -l");
-    }
-
-    /// Path of `fish`, when it is installed.
-    fn fish() -> Option<PathBuf> {
-        [
-            "/usr/bin/fish",
-            "/usr/local/bin/fish",
-            "/bin/fish",
-            "/opt/homebrew/bin/fish",
-        ]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
-    }
-
-    #[test]
-    fn the_script_parses_and_reaches_the_login_shell_in_fish() {
-        let Some(fish) = fish() else {
-            eprintln!("fish is not installed: skipped");
-            return;
-        };
-        for (resume, report) in [(&["true"][..], false), (&["sh", "-c", "exit 3"][..], true)] {
-            // Written for fish, with the login shell replaced by `echo` to see it start.
-            let resume: Vec<String> = resume.iter().map(|w| w.to_string()).collect();
-            let script = script_for(&resume, "/bin/echo", ShellFamily::Fish, now_secs());
-            let out = Command::new(&fish)
-                .args(["-i", "-c", &script])
-                .stdin(Stdio::null())
-                .output()
-                .unwrap();
-            let (stdout, stderr) = (
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr),
-            );
-            assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
-            assert!(!stderr.contains("$?"), "{stderr}");
-            assert!(stdout.trim_end().ends_with("-l"), "{stdout}");
-            assert_eq!(
-                stdout.contains("could not be resumed (exit status 3)"),
-                report,
-                "{stdout}"
-            );
-        }
-    }
-
-    fn run_script(resume: &[&str]) -> String {
-        run_script_woken_at(resume, now_secs())
-    }
-
-    fn run_script_woken_at(resume: &[&str], woke_at: u64) -> String {
-        let resume: Vec<String> = resume.iter().map(|w| w.to_string()).collect();
-        let out = Command::new("sh")
-            .args([
-                "-c",
-                &script_for(&resume, "/bin/echo", ShellFamily::Posix, woke_at),
-            ])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    }
-
-    #[test]
-    fn a_quick_failure_is_explained_and_the_shell_still_starts() {
-        let stdout = run_script(&["sh", "-c", "exit 3"]);
-        assert!(
-            stdout.contains("could not be resumed (exit status 3)"),
-            "{stdout}"
-        );
-        assert!(stdout.contains("command tried: sh -c 'exit 3'"), "{stdout}");
-        assert!(
-            stdout.ends_with("-l\n"),
-            "the shell is still exec'd: {stdout}"
-        );
+        assert!(text.contains("command tried: sh -c 'exit 3'"), "{text}");
     }
 
     #[test]
     fn a_failure_long_after_the_wake_is_an_agent_the_user_quit() {
-        // The pane is old, the Wake is a minute old: nothing is reported.
-        let stdout = run_script_woken_at(&["sh", "-c", "exit 3"], now_secs() - 60);
-        assert_eq!(stdout, "-l\n");
-    }
-
-    #[test]
-    fn a_failure_is_reported_whatever_the_age_of_the_pane() {
-        // The script runs in a shell that is not new: only the Wake time counts.
-        let out = Command::new("sh")
-            .args([
-                "-c",
-                &format!(
-                    "sleep 2; {}",
-                    script_for(
-                        &["sh".into(), "-c".into(), "exit 3".into()],
-                        "/bin/echo",
-                        ShellFamily::Posix,
-                        now_secs()
-                    )
-                ),
-            ])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("could not be resumed"), "{stdout}");
+        assert_eq!(failure_message(3, "claude", now_secs() - 60), "");
     }
 
     #[test]
     fn a_successful_resume_prints_nothing() {
-        assert_eq!(run_script(&["true"]), "-l\n");
+        assert_eq!(failure_message(0, "claude", now_secs()), "");
     }
 
     #[test]
