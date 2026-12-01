@@ -291,8 +291,8 @@ state directory, the watcher, the Placeholder and `ps`, and says which one is mi
   reproduces Claude Code's prompt. Prompt detection was checked against real Claude Code screens.
 - **Codex, Cursor, Gemini**: built-in profiles are best effort and have not been run against the real
   agents. If one misbehaves, override its fields in `[agents.<kind>]` and please open an issue.
-- **Shells**: the end-to-end suite runs the wake in bash; zsh is only covered by unit tests of the script, and fish is covered by a unit
-  test that runs the wake script in a real fish when one is installed.
+- **Shells**: the end-to-end suite runs sleep, wake and a second sleep with bash, zsh and fish as the
+  pane shell. The Placeholder's own tests drive a pty with stub shells.
 - **Linux**: tested. **macOS**: the binaries are cross-compiled and the code paths that differ
   (process environment lookup) are unit tested, but nothing has been run on a Mac yet.
 - Herdr versions 0.9.3 and 0.9.4 were not exercised individually.
