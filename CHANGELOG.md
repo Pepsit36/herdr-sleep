@@ -14,6 +14,17 @@ a published entry is frozen, typo included.
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-01
+
+<!-- stamped -->
+
+### Fixed
+
+- **Install:** the archives of a release are uploaded to GitHub, as a draft, before its tag is
+  pushed, and the release is published once the tag is there. An install can no longer find a tag
+  without its binaries (it used to fail without Rust for the length of the upload, or for good when
+  the upload failed).
+
 ## [0.11.0] - 2026-11-27
 
 <!-- stamped -->

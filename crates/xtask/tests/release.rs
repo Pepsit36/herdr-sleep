@@ -528,6 +528,8 @@ struct State {
     /// Answers to the tag lookup that are still 404.
     tag_misses: u32,
     release_body: Option<String>,
+    /// Whether the release is still a draft: the tag lookup of the API does not see it.
+    draft: bool,
     assets: Vec<(u64, String, usize)>,
     next_id: u64,
     /// Upload attempt numbers (from 1) that fail with HTTP 500.
@@ -545,7 +547,8 @@ impl State {
             .map(|(id, name, size)| format!("{{\"id\":{id},\"name\":\"{name}\",\"size\":{size}}}"))
             .collect();
         format!(
-            "{{\"id\":1,\"tag_name\":\"v0.1.0\",\"assets\":[{}]}}",
+            "{{\"id\":1,\"tag_name\":\"v0.1.0\",\"draft\":{},\"assets\":[{}]}}",
+            self.draft,
             assets.join(",")
         )
     }
@@ -568,13 +571,23 @@ fn answer(state: &Mutex<State>, method: &str, target: &str, body: &[u8]) -> (u16
             (404, "{}".into())
         }
         ("GET", "/repos/o/r/git/ref/tags/v0.1.0") => (200, "{}".into()),
-        ("GET", "/repos/o/r/releases/tags/v0.1.0") if s.release_body.is_some() => {
+        ("GET", "/repos/o/r/releases/tags/v0.1.0") if s.release_body.is_some() && !s.draft => {
             (200, s.release_json())
         }
         ("GET", "/repos/o/r/releases/tags/v0.1.0") => (404, "{}".into()),
+        ("GET", "/repos/o/r/releases") if s.release_body.is_some() => {
+            (200, format!("[{}]", s.release_json()))
+        }
+        ("GET", "/repos/o/r/releases") => (200, "[]".into()),
         ("POST", "/repos/o/r/releases") => {
-            s.release_body = Some(String::from_utf8_lossy(body).into_owned());
+            let text = String::from_utf8_lossy(body).into_owned();
+            s.draft = text.contains("\"draft\":true");
+            s.release_body = Some(text);
             (201, s.release_json())
+        }
+        ("PATCH", "/repos/o/r/releases/1") => {
+            s.draft = !String::from_utf8_lossy(body).contains("\"draft\":false");
+            (200, s.release_json())
         }
         ("POST", "/up/repos/o/r/releases/1/assets") => {
             s.upload_attempts += 1;
@@ -760,6 +773,68 @@ fn publish_creates_the_release_and_attaches_every_file_once() {
         assert_eq!(s.count("POST /repos/o/r/releases"), 1);
         assert_eq!(s.count("POST /up"), 4);
         assert_eq!(s.assets.len(), 4);
+    });
+}
+
+#[test]
+fn a_staged_release_uploads_everything_before_the_tag_and_stays_a_draft() {
+    if !have_curl() {
+        return;
+    }
+    let (repo, stub) = (Repo::new(), Stub::start());
+    // The tag never arrives: staging must not look for it.
+    stub.with(|s| s.tag_misses = u32::MAX);
+    let run = publish(&repo, &stub, &["--version", "0.1.0", "--stage"]);
+    assert_eq!(run.code, 0, "{}{}", run.out, run.err);
+    stub.with(|s| {
+        assert_eq!(s.count("GET /repos/o/r/git/ref/tags"), 0);
+        assert_eq!(s.assets.len(), 4);
+        assert!(s.draft);
+        assert_eq!(s.count("PATCH"), 0);
+        assert!(s.release_body.clone().unwrap().contains("\"draft\":true"));
+    });
+    // Staging twice changes nothing.
+    let again = publish(&repo, &stub, &["--version", "0.1.0", "--stage"]);
+    assert_eq!(again.code, 0, "{}{}", again.out, again.err);
+    stub.with(|s| {
+        assert_eq!(s.count("POST /repos/o/r/releases"), 1);
+        assert_eq!(s.count("POST /up"), 4);
+    });
+}
+
+#[test]
+fn the_release_is_published_once_the_tag_is_there() {
+    if !have_curl() {
+        return;
+    }
+    let (repo, stub) = (Repo::new(), Stub::start());
+    let staged = publish(&repo, &stub, &["--version", "0.1.0", "--stage"]);
+    assert_eq!(staged.code, 0, "{}{}", staged.out, staged.err);
+    stub.with(|s| s.tag_misses = 2);
+    let run = publish(&repo, &stub, &["--version", "0.1.0"]);
+    assert_eq!(run.code, 0, "{}{}", run.out, run.err);
+    stub.with(|s| {
+        assert!(!s.draft, "the draft was not published");
+        assert_eq!(s.count("PATCH /repos/o/r/releases/1"), 1);
+        assert_eq!(s.count("GET /repos/o/r/git/ref/tags/v0.1.0"), 3);
+        // The files staged earlier were not uploaded again, nor the release made again.
+        assert_eq!(s.count("POST /up"), 4);
+        assert_eq!(s.count("POST /repos/o/r/releases"), 1);
+    });
+}
+
+#[test]
+fn a_publish_that_was_never_staged_still_creates_and_publishes() {
+    if !have_curl() {
+        return;
+    }
+    let (repo, stub) = (Repo::new(), Stub::start());
+    let run = publish(&repo, &stub, &["--version", "0.1.0"]);
+    assert_eq!(run.code, 0, "{}{}", run.out, run.err);
+    stub.with(|s| {
+        assert!(!s.draft);
+        assert_eq!(s.assets.len(), 4);
+        assert_eq!(s.count("PATCH /repos/o/r/releases/1"), 1);
     });
 }
 
