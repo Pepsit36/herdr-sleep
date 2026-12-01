@@ -287,7 +287,10 @@ s2_wake_by_enter() {
   if [ "$(agent_session "$PANE_A")" = "$SID" ]; then ok "same session id ($SID)"; else bad "session id is '$(agent_session "$PANE_A")', expected $SID"; fi
   if wait_for 20 is_named "$PANE_A" alpha; then ok "the name alpha is given back"; else bad "the name after the wake is '$(agent_name "$PANE_A")', expected alpha"; fi
   if screen_has "$PANE_A" "fake claude session $SID"; then ok "the screen shows the resumed session"; else bad "the screen does not show 'fake claude session $SID'"; fi
-  if [ -z "$(placeholder_pid "$PANE_A")" ]; then ok "the Placeholder is gone"; else bad "the Placeholder still runs"; fi
+  # The Placeholder stays as the process of the pane while the agent runs, as its parent.
+  local holder
+  holder="$(placeholder_pid "$PANE_A")"
+  if [ -n "$holder" ] && [ -n "$(pgrep -P "$holder")" ]; then ok "the Placeholder only holds the pane: the agent runs under it"; else bad "no agent under the Placeholder (pid '$holder')"; fi
 }
 
 s18_woken_pane_loses_its_marker() {
@@ -781,9 +784,9 @@ s27_a_woken_agent_can_sleep_again() {
     herdr pane send-keys "$PANE_A" enter >/dev/null 2>&1
     if wait_for 40 is_awake_idle "$PANE_A"; then ok "$shell_name: alpha wakes"; else bad "$shell_name: no wake: kind=$(agent_kind "$PANE_A")"; return; fi
     local out
-    sleep 3
+    wait_for 30 steady_idle "$PANE_A"
     out="$(hs sleep "$PANE_A" --json 2>&1)"
-    if wait_for 30 is_asleep "$PANE_A"; then ok "$shell_name: the woken agent sleeps again"; else bad "$shell_name: not asleep again (kind=$(agent_kind "$PANE_A")); sleep said: $out"; return; fi
+    if wait_for 30 is_asleep "$PANE_A"; then ok "$shell_name: the woken agent sleeps again"; else bad "$shell_name: not asleep again (kind=$(agent_kind "$PANE_A")); sleep said: $out"; ps -eo pid,ppid,pgid,tpgid,args --forest | grep -E "herdr-sleep-ph|fish|claude|zsh" | grep -v grep | while read -r line; do note "$line"; done; return; fi
     end_world
   done
 }
