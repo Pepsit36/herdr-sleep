@@ -1,5 +1,10 @@
 //! `release publish-github`: the GitHub release, its assets, and their check.
 //!
+//! The release is made in two steps so that users never meet a tag without files.
+//! `--stage` creates it as a draft and uploads and checks every file, before the
+//! release commit and its tag exist. Without it the command waits for the tag on
+//! GitHub, completes whatever the stage left undone, and publishes the draft.
+//!
 //! HTTP goes through `curl`, configured on its standard input so that the
 //! token never shows in a process listing. Every step first looks at what is
 //! already there, so running it twice attaches each file once.
@@ -15,7 +20,7 @@ use crate::cli::{Failure, Options, Outcome, error, usage};
 use crate::version::Version;
 
 use super::json::{Json, quote};
-use super::{manifest_version, notes};
+use super::{manifest_version, notes, take_flag};
 
 const DEFAULT_REPOSITORY: &str = "Pepsit36/herdr-sleep";
 const DEFAULT_API: &str = "https://api.github.com";
@@ -150,6 +155,8 @@ impl Github {
         }
     }
 
+    /// The release of `tag`, published or still a draft. The tag lookup of the API does not
+    /// return drafts, so they are looked for among the latest releases.
     fn release_by_tag(&self, tag: &str) -> Result<Option<Json>, Failure> {
         let reply = self.request(
             "GET",
@@ -157,13 +164,31 @@ impl Github {
             None,
             None,
         )?;
-        match reply.status {
-            404 => Ok(None),
-            _ => {
-                self.expect(&reply, &[200], "reading the release")?;
-                Json::parse(&reply.body).map(Some).map_err(error)
-            }
+        if reply.status != 404 {
+            self.expect(&reply, &[200], "reading the release")?;
+            return Json::parse(&reply.body).map(Some).map_err(error);
         }
+        let reply = self.request("GET", &self.repo_url("releases?per_page=100"), None, None)?;
+        self.expect(&reply, &[200], "listing the releases")?;
+        let list = Json::parse(&reply.body).map_err(error)?;
+        Ok(list
+            .as_array()
+            .iter()
+            .find(|release| release.get("tag_name").and_then(Json::as_str) == Some(tag))
+            .cloned())
+    }
+
+    /// Turns a draft into the published release.
+    fn publish_draft(&self, id: u64, tag: &str) -> Result<(), Failure> {
+        let reply = self.request(
+            "PATCH",
+            &self.repo_url(&format!("releases/{id}")),
+            Some("{\"draft\":false}"),
+            None,
+        )?;
+        self.expect(&reply, &[200], "publishing the release")?;
+        println!("publish-github: published release {tag}");
+        Ok(())
     }
 
     fn ensure_release(&self, tag: &str, notes: &str) -> Result<Json, Failure> {
@@ -172,14 +197,14 @@ impl Github {
             return Ok(found);
         }
         let body = format!(
-            "{{\"tag_name\":{},\"name\":{},\"body\":{},\"draft\":false,\"prerelease\":false}}",
+            "{{\"tag_name\":{},\"name\":{},\"body\":{},\"draft\":true,\"prerelease\":false}}",
             quote(tag),
             quote(tag),
             quote(notes)
         );
         let reply = self.request("POST", &self.repo_url("releases"), Some(&body), None)?;
         self.expect(&reply, &[201], "creating the release")?;
-        println!("publish-github: created release {tag}");
+        println!("publish-github: created the draft of release {tag}");
         Json::parse(&reply.body).map_err(error)
     }
 }
@@ -240,8 +265,9 @@ fn seconds(options: &Options, name: &str, default: u64) -> Result<Duration, Fail
 }
 
 pub(super) fn run(args: &[String], dry_run: bool) -> Outcome {
+    let (stage, args) = take_flag(args, "--stage");
     let options = Options::parse(
-        args,
+        &args,
         &["--dist", "--version", "--wait-seconds", "--poll-seconds"],
     )?;
     options.no_positional()?;
@@ -259,15 +285,20 @@ pub(super) fn run(args: &[String], dry_run: bool) -> Outcome {
         std::env::var("GITHUB_REPOSITORY").unwrap_or_else(|_| DEFAULT_REPOSITORY.to_string());
 
     if dry_run {
-        println!("publish-github: would wait for {tag} on {repository}");
+        if !stage {
+            println!("publish-github: would wait for {tag} on {repository}");
+        }
         println!(
-            "publish-github: would create the release {tag} if missing, with {} lines of notes",
+            "publish-github: would create the draft of release {tag} if missing, with {} lines of notes",
             notes.lines().count()
         );
         for (name, _, size) in &files {
             println!(
                 "publish-github: would attach {name} ({size} bytes) unless it is attached with that size"
             );
+        }
+        if !stage {
+            println!("publish-github: would publish the release {tag}");
         }
         return Ok(0);
     }
@@ -288,7 +319,7 @@ pub(super) fn run(args: &[String], dry_run: bool) -> Outcome {
         uploads: std::env::var("GITHUB_UPLOAD_URL").unwrap_or_else(|_| DEFAULT_UPLOADS.to_string()),
         scratch: scratch.clone(),
     };
-    let result = publish(&github, &options, &tag, &notes, &files);
+    let result = publish(&github, &options, &tag, &notes, &files, stage);
     let _ = fs::remove_dir_all(&scratch);
     result?;
     Ok(0)
@@ -300,12 +331,16 @@ fn publish(
     tag: &str,
     notes: &str,
     files: &[(String, PathBuf, u64)],
+    stage: bool,
 ) -> Result<(), Failure> {
-    github.wait_for_tag(
-        tag,
-        seconds(options, "--wait-seconds", 600)?,
-        seconds(options, "--poll-seconds", 10)?,
-    )?;
+    // The staged files go up before the tag exists: only the publication needs it.
+    if !stage {
+        github.wait_for_tag(
+            tag,
+            seconds(options, "--wait-seconds", 600)?,
+            seconds(options, "--poll-seconds", 10)?,
+        )?;
+    }
     let release = github.ensure_release(tag, notes)?;
     let id = release
         .get("id")
@@ -374,5 +409,8 @@ fn publish(
         "publish-github: {} files verified on release {tag}",
         files.len()
     );
+    if !stage && verified.get("draft").and_then(Json::as_bool) == Some(true) {
+        github.publish_draft(id, tag)?;
+    }
     Ok(())
 }

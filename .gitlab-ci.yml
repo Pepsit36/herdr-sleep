@@ -238,6 +238,10 @@ release:
       git config user.email "release@$CI_SERVER_HOST"
       git remote set-url origin "https://release:${GITLAB_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
       git fetch --tags origin
+      # The files go to a draft release first, so a tag never sits on GitHub without them: the
+      # commit and the tag come once the upload is verified, and the draft is published after.
+      # A resumed release already has its tag, and its files are replaced by the last step.
+      if [ "${RESUME_RELEASE:-0}" != 1 ]; then cargo xtask release publish-github --stage; fi
       cargo xtask release commit
       cargo xtask release publish-github
       cargo xtask release notes --version "$VERSION" > notes.md

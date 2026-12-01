@@ -38,11 +38,14 @@ Subcommands, in the order the pipeline runs them:
       push the branch and then the tag. Reuses a release commit, tag or pushed
       branch left by an earlier attempt instead of failing. Does nothing, and
       succeeds, with RESUME_RELEASE=1 (see prepare).
-  publish-github [--dist DIR] [--version X.Y.Z] [--wait-seconds N] [--poll-seconds N]
-      With GITHUB_TOKEN: wait for the tag on GitHub, create the release when it is
-      missing, upload every archive and checksum of DIR that is not attached yet,
-      then verify the uploaded sizes. GITHUB_REPOSITORY, GITHUB_API_URL and
-      GITHUB_UPLOAD_URL override the defaults (Pepsit36/herdr-sleep, github.com).
+  publish-github [--stage] [--dist DIR] [--version X.Y.Z] [--wait-seconds N] [--poll-seconds N]
+      With GITHUB_TOKEN: create the release as a draft when it is missing, upload
+      every archive and checksum of DIR that is not attached yet, verify the
+      uploaded sizes. --stage stops there, before the release commit and its tag
+      exist. Without it the command first waits for the tag on GitHub, then
+      completes the same steps and publishes the draft. GITHUB_REPOSITORY,
+      GITHUB_API_URL and GITHUB_UPLOAD_URL override the defaults
+      (Pepsit36/herdr-sleep, github.com).
 
 Options:
   --dry-run   Say what would happen; change nothing and call no network.
