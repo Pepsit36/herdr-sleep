@@ -14,6 +14,10 @@ a published entry is frozen, typo included.
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-01
+
+<!-- stamped -->
+
 ### Fixed
 
 - **Install:** the archives of a release are uploaded to GitHub, as a draft, before its tag is
